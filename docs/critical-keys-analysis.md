@@ -1,14 +1,18 @@
-# GLASS Database: Critical Foreign Keys Analysis
+# GLASS Database: FK Risk & Table-Replace Safety — Full Thread
 
-## Question
+---
+
+## Thread 1
+
+### Question
 
 > Which keys are the most critical and if deleted, can set a cascading effect that potentially can delete rows in most if not all tables?
 
 ---
 
-## Analysis
+### Analysis
 
-### Important Caveat: No CASCADE DELETE is Configured
+#### Important Caveat: No CASCADE DELETE is Configured
 
 Every single FK relationship in the schema has `ON DELETE = NO ACTION` and `ON UPDATE = NO ACTION`. This means **deleting a parent row will not automatically cascade** — instead, PostgreSQL will **raise an error and block the delete** if any child rows reference it. There are no automatic cascading deletes in this schema as currently modeled.
 
@@ -16,7 +20,7 @@ That said, the question is still meaningful: **which key, if you *forced* a dele
 
 ---
 
-## The Dependency Chain
+#### The Dependency Chain
 
 The FK hierarchy (child → parent) is:
 
@@ -30,15 +34,13 @@ clinical.case_projects   clinical.case_sources
           biospecimen.aliquots     ← aliquot_barcode is the most connected hub
               ↑         ↑         ↑
       analysis.files  readgroups  snv_genotypes
-           ↑               ↑           ↑
-    files_readgroups  files_readgroups  analysis.snvs
+           ↑               ↑
+    files_readgroups  files_readgroups
 ```
 
 ---
 
-## The Answer: `aliquot_barcode` in `biospecimen.aliquots`
-
-### Why `aliquot_barcode` is the #1 Most Critical Key
+#### The Answer: `aliquot_barcode` in `biospecimen.aliquots`
 
 `aliquot_barcode` is the **central hub** — it is a FK target referenced by **3 downstream tables simultaneously**:
 
@@ -52,7 +54,7 @@ Deleting one aliquot row would (if cascaded) destroy rows in **5 tables**: `file
 
 ---
 
-## Ranked Criticality
+#### Ranked Criticality
 
 | Rank | Key | Table | Tables Affected if Deleted (with cascade) |
 |---|---|---|---|
@@ -64,7 +66,7 @@ Deleting one aliquot row would (if cascaded) destroy rows in **5 tables**: `file
 
 ---
 
-## The True Root: `case_barcode` in `clinical.cases`
+#### The True Root: `case_barcode` in `clinical.cases`
 
 If you trace the **full transitive chain**, a single row deletion in `clinical.cases` (by its natural key `case_barcode`) can propagate all the way down through **7 of the 8 non-lookup tables** (everything except `analysis.snvs`, which is a shared variant catalogue not tied to a specific case):
 
@@ -77,7 +79,7 @@ clinical.cases → biospecimen.samples → biospecimen.aliquots
 
 ---
 
-## Summary
+#### Summary
 
 > **`case_barcode`** (in `clinical.cases`) is the most critical key from a data integrity standpoint — it sits at the root of the entire biospecimen-analysis hierarchy. However, since `aliquot_barcode` is the direct FK parent of 3 tables and is the operational hub of the analysis schema, **`aliquot_barcode`** is the most practically sensitive key for day-to-day data management.
 >
@@ -85,7 +87,7 @@ clinical.cases → biospecimen.samples → biospecimen.aliquots
 
 ---
 
-## FK Relationship Inventory (Full)
+#### FK Relationship Inventory (Full)
 
 All relationships extracted from `dbm/glass.dbm`:
 
@@ -105,3 +107,88 @@ All relationships extracted from `dbm/glass.dbm`:
 | `biospecimen.readgroups` | `analysis.files_readgroups` | rel_files_readgroups_readgroups | NO ACTION | NO ACTION |
 | `biospecimen.aliquots` | `analysis.snv_genotypes` | rel_snv_genotypes_aliquots | NO ACTION | NO ACTION |
 | `analysis.snvs` | `analysis.snv_genotypes` | rel_snv_genotypes_snvs | NO ACTION | NO ACTION |
+
+---
+
+---
+
+## Thread 2
+
+### Question
+
+> What if I replace either `clinical.cases` or `biospecimen.aliquots` table from say Python or R API?
+
+---
+
+### Answer
+
+In Python (`pandas`) and R (`DBI`/`dbplyr`), "replace" typically means:
+
+**Python:**
+```python
+df.to_sql('cases', engine, schema='clinical', if_exists='replace')
+```
+
+**R:**
+```r
+DBI::dbWriteTable(con, DBI::Id(schema='clinical', table='cases'), df, overwrite=TRUE)
+```
+
+Both operations internally execute: **`DROP TABLE` → `CREATE TABLE` → `INSERT`**
+
+---
+
+#### What PostgreSQL will actually do
+
+**It will block the DROP.** Since `biospecimen.samples` holds a FK constraint pointing *to* `clinical.cases`, PostgreSQL refuses to drop the parent table and raises:
+
+```
+ERROR:  cannot drop table clinical.cases because other objects depend on it
+DETAIL:  constraint rel_samples_cases on table biospecimen.samples depends on table clinical.cases
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+```
+
+The same applies to `biospecimen.aliquots` — `analysis.files`, `biospecimen.readgroups`, and `analysis.snv_genotypes` all hold FKs pointing to it.
+
+---
+
+#### If you force it with CASCADE (or use a raw SQL workaround)
+
+If someone manually runs `DROP TABLE clinical.cases CASCADE` or the driver issues it, the cascade drops the FK **constraints** on the child tables (not the child rows themselves):
+
+| Consequence | Detail |
+|---|---|
+| FK constraints gone | Child tables lose referential enforcement — orphaned rows become possible silently |
+| Child data intact but unvalidated | `biospecimen.samples` still has its rows, but `case_barcode` values are no longer checked |
+| New table has no FKs | The recreated table is a plain unrelated table |
+| Mismatched barcodes cause silent orphans | If the new `cases` data has different `case_barcode` values, all downstream data becomes unlinked |
+
+---
+
+#### Safe patterns to use instead
+
+| Goal | Safe approach |
+|---|---|
+| Refresh all rows | `TRUNCATE clinical.cases CASCADE` (removes dependent rows), then re-insert |
+| Preserve child data, update parent | `INSERT ... ON CONFLICT (case_barcode) DO UPDATE SET ...` (upsert) |
+| Python upsert | SQLAlchemy `insert(...).on_conflict_do_update(index_elements=['case_barcode'], set_={...})` |
+| R upsert | `DBI::dbExecute(con, "INSERT INTO clinical.cases ... ON CONFLICT (case_barcode) DO UPDATE SET ...")` |
+| Bulk replace (transactional) | Wrap in a transaction: disable triggers → truncate → reload → re-enable → verify → commit |
+
+---
+
+#### Comparison: `clinical.cases` vs `biospecimen.aliquots`
+
+| Aspect | `clinical.cases` | `biospecimen.aliquots` |
+|---|---|---|
+| Direct FK children | 1 (`biospecimen.samples`) | 3 (`analysis.files`, `biospecimen.readgroups`, `analysis.snv_genotypes`) |
+| Total transitive downstream tables | 7 | 5 |
+| Replace blocked by FK? | Yes — `biospecimen.samples` FK blocks it | Yes — 3 FK constraints block it |
+| DROP CASCADE drops constraints on | `biospecimen.samples` | `analysis.files`, `biospecimen.readgroups`, `analysis.snv_genotypes` |
+| Risk level | Higher (root of entire hierarchy) | High (hub of all analysis data) |
+
+---
+
+#### Bottom Line
+
+> Never use `if_exists='replace'` / `overwrite=TRUE` on tables that are FK parents in this schema. PostgreSQL will block it (which is protective), but if bypassed, you lose all referential integrity silently. Always use **upsert** (`ON CONFLICT DO UPDATE`) for safe, FK-preserving updates from Python or R.
